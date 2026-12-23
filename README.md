@@ -43,3 +43,10 @@ To rebuild the APK yourself: build the web app, copy `dist/*` into `android-app/
 - Aspect presets: 16:9 YouTube, 9:16 Shorts, 1:1, 4:5, 21:9
 - Export 720p/1080p MP4/WebM with mixed audio, no watermark
 - Undo/redo, save/open project JSON
+
+## Windows desktop app (.exe)
+
+A portable Windows build is included as `CutStudio-Windows.exe` (no install needed — double-click to run, Windows 10/11 64-bit). Exported videos save to your Downloads folder.
+
+To rebuild it: `pnpm exec vite build --base ./` then `pnpm exec electron-builder --win portable --x64` (output in `release/`). The repo also has a GitHub Actions workflow (`.github/workflows/windows-exe.yml`) that builds the EXE on a Windows runner whenever `main` changes — download it from the workflow run's Artifacts.
+

@@ -1,0 +1,25 @@
+appId: com.cutstudio.editor
+productName: CutStudio
+copyright: Copyright © 2026 Sarthak Maurya
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**
+  - electron/**
+  - package.json
+
+win:
+  signAndEditExecutable: false
+  target:
+    - target: portable
+      arch:
+        - x64
+  icon: build/icon.ico
+
+portable:
+  artifactName: CutStudio-Windows.exe
+
+publish: null

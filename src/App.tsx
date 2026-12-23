@@ -14,6 +14,7 @@ import { MediaElements, createElements, drawScene, syncVideos, loadAssetMetadata
 import { exportProject, exportSize } from './exporter';
 
 type PanelTab = 'media' | 'text' | 'audio' | 'filters' | 'canvas';
+declare global { interface Window { CutStudioDesktop?: { platform: string; saveVideo: (n: string, b: string) => Promise<any>; saveFileDialog: (n: string, b: string) => Promise<any> } } }
 type Selection =
   | { kind: 'clip'; id: string }
   | { kind: 'text'; id: string }
@@ -518,12 +519,24 @@ export default function App() {
     elementsRef.current.audios.forEach((a) => a.pause());
     try {
       const result = await exportProject(projectRef.current, assetsRef.current, elementsRef.current, durationRef.current, quality, (p) => setExporting({ pct: Math.round(p * 100) }), exportCancelRef.current);
-      const url = URL.createObjectURL(result.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${projectRef.current.title.replace(/\s+/g, '-').toLowerCase() || 'video'}-${quality}.${result.ext}`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      const fileName = `${projectRef.current.title.replace(/\s+/g, '-').toLowerCase() || 'video'}-${quality}.${result.ext}`;
+      const desktop = (window as any).CutStudioDesktop;
+      if (desktop?.saveVideo) {
+        const base64: string = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+          reader.readAsDataURL(result.blob);
+        });
+        const saved = await desktop.saveVideo(fileName, base64);
+        if (!saved?.ok) throw new Error('Desktop save failed');
+      } else {
+        const url = URL.createObjectURL(result.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      }
       setExporting({ pct: 100, done: `Saved .${result.ext} — ready for YouTube!` });
       showToast('Export complete — check your downloads');
     } catch (err) {
