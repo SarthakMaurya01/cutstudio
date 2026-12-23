@@ -15,6 +15,7 @@ export interface Clip {
   id: string;
   assetId: string;
   track: 'V1' | 'V2';
+  lane: number; // V2 lane index (0 = first overlay track)
   start: number; // timeline start (only used for V2; V1 is computed)
   trimStart: number; // source offset seconds
   duration: number; // timeline duration seconds
@@ -35,6 +36,7 @@ export interface Clip {
 
 export interface TextOverlay {
   id: string;
+  lane: number;
   text: string;
   start: number;
   duration: number;
@@ -55,6 +57,7 @@ export interface TextOverlay {
 
 export interface MusicClip {
   id: string;
+  lane: number;
   assetId: string;
   start: number;
   duration: number;
@@ -162,6 +165,22 @@ export function totalDuration(clips: Clip[], texts: TextOverlay[], music: MusicC
   for (const t of texts) end = Math.max(end, t.start + t.duration);
   for (const m of music) end = Math.max(end, m.start + m.duration);
   return Math.max(end, 0.1);
+}
+
+/** Smallest lane index with no overlap at [start, start+dur). This is what
+ *  keeps a second music/text/overlay clip on its OWN track instead of
+ *  landing on top of the first one. */
+export function findFreeLane<T extends { start: number; duration: number; lane?: number }>(
+  items: T[], start: number, dur: number
+): number {
+  let lane = 0;
+  while (true) {
+    const conflict = items.some(
+      (i) => (i.lane || 0) === lane && start < i.start + i.duration && start + dur > i.start
+    );
+    if (!conflict) return lane;
+    lane++;
+  }
 }
 
 export function emptyProject(): ProjectState {

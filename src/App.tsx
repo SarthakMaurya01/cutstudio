@@ -3,12 +3,12 @@ import {
   Play, Pause, SkipBack, SkipForward, Scissors, Trash2, Copy, Undo2, Redo2, Download, X,
   Upload, Film, Music, Type, Image as ImageIcon, Sparkles, Volume2, VolumeX, Maximize,
   ChevronLeft, ChevronRight, Plus, Layers, Wand2, Save, FolderOpen, RotateCcw, FlipHorizontal2,
-  MousePointer2, Clock, Gauge, SlidersHorizontal, Check,
+  MousePointer2, Clock, Gauge, SlidersHorizontal, Check, Magnet, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import {
   MediaAsset, Clip, TextOverlay, MusicClip, ProjectState, AspectKey,
   ASPECTS, FILTERS, TEXT_PRESETS, EMOJIS, FONT_OPTIONS, DEMO_VIDEOS,
-  uid, fmtTime, fmtTimeMs, clipStart, totalDuration, emptyProject,
+  uid, fmtTime, fmtTimeMs, clipStart, totalDuration, emptyProject, findFreeLane,
 } from './types';
 import { MediaElements, createElements, drawScene, syncVideos, loadAssetMetadata, ensureVideo, ensureAudio } from './engine';
 import { exportProject, exportSize } from './exporter';
@@ -23,6 +23,19 @@ type Selection =
 interface Snapshot { clips: Clip[]; texts: TextOverlay[]; music: MusicClip[]; settings: ProjectState['settings']; title: string; }
 
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
+
+function waveBars(seedStr: string, width: number) {
+  const bars = Math.max(8, Math.min(110, Math.floor(width / 6)));
+  let seed = 7;
+  for (const ch of seedStr) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  const out = [];
+  for (let i = 0; i < bars; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const h = 18 + ((seed >> 8) % 72);
+    out.push(<span key={i} style={{ height: h + '%' }} />);
+  }
+  return out;
+}
 
 function snapshotOf(p: ProjectState): Snapshot {
   return { clips: clone(p.clips), texts: clone(p.texts), music: clone(p.music), settings: clone(p.settings), title: p.title };
@@ -41,6 +54,9 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [zoom, setZoom] = useState(28); // px per second
+  const [snapTime, setSnapTime] = useState<number | null>(null);
+  const [snapEnabled, setSnapEnabled] = useState(true);
+  const [dropPreview, setDropPreview] = useState<{ time: number; type: string | null; lane: number | null } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState<{ pct: number; done?: string } | null>(null);
   const [mobileView, setMobileView] = useState<'edit' | 'preview'>('edit');
@@ -57,6 +73,9 @@ export default function App() {
   const playingRef = useRef(false);
   const exportCancelRef = useRef({ cancelled: false });
   const dragRef = useRef<any>(null);
+  const tlScrollRef = useRef<HTMLDivElement>(null);
+  const tlInnerRef = useRef<HTMLDivElement>(null);
+  const dragAssetRef = useRef<string | null>(null);
   const toastTimer = useRef<any>(null);
 
   const duration = useMemo(() => totalDuration(project.clips, project.texts, project.music), [project]);
@@ -198,6 +217,17 @@ export default function App() {
     if (timeRef.current > duration) setTimeBoth(duration);
   }, [duration, setTimeBoth]);
 
+  // CapCut-style: timeline follows the playhead while playing
+  useEffect(() => {
+    if (!playing) return;
+    const sc = tlScrollRef.current;
+    if (!sc) return;
+    const x = 86 + timeRef.current * zoom;
+    if (x < sc.scrollLeft + 90 || x > sc.scrollLeft + sc.clientWidth - 40) {
+      sc.scrollLeft = Math.max(0, x - 140);
+    }
+  }, [time, playing, zoom]);
+
   // ---------- media import ----------
   const addAssets = useCallback(async (files: FileList | File[] | MediaAsset[], opts?: { silent?: boolean }) => {
     const list = Array.from(files as any) as any[];
@@ -256,10 +286,14 @@ export default function App() {
     const asset = assetsRef.current.get(assetId);
     if (!asset) return;
     const dur = knownDuration || asset.duration || (asset.kind === 'image' ? 5 : 10);
+    const clipDur = asset.kind === 'image' ? 5 : dur;
+    const start = track === 'V2' ? timeRef.current : 0;
+    const lane = track === 'V2'
+      ? findFreeLane(projectRef.current.clips.filter((c) => c.track === 'V2'), start, clipDur)
+      : 0;
     const clip: Clip = {
-      id: uid(), assetId, track,
-      start: track === 'V2' ? timeRef.current : 0,
-      trimStart: 0, duration: Math.min(dur, asset.kind === 'image' ? 5 : dur),
+      id: uid(), assetId, track, lane, start,
+      trimStart: 0, duration: clipDur,
       speed: 1, volume: 0.9, muted: false, filter: 'none', opacity: 1,
       scale: 1, x: 0, y: 0, rotation: 0, flipH: false, fadeIn: 0, fadeOut: 0.4,
       label: asset.name,
@@ -267,66 +301,104 @@ export default function App() {
     updateProject((p) => { p.clips.push(clip); return p; });
     setSelection({ kind: 'clip', id: clip.id });
     setTab('media');
-    showToast(track === 'V2' ? 'Overlay added at playhead' : 'Clip added to timeline');
+    showToast(track === 'V2' ? `Overlay added at playhead${lane > 0 ? ` on track V${lane + 2}` : ''}` : 'Clip added to timeline');
   }, [updateProject, showToast]);
 
-  const addMusicToTimeline = useCallback((assetId: string) => {
+
+  const addMusicToTimeline = useCallback((assetId: string, atTime?: number, laneHint?: number | null) => {
     const asset = assetsRef.current.get(assetId);
     if (!asset) return;
+    const start = atTime ?? timeRef.current;
     const dur = asset.duration || 30;
-    const m: MusicClip = { id: uid(), assetId, start: timeRef.current, duration: Math.min(dur, 60), volume: 0.35, fadeIn: 1, fadeOut: 2 };
+    const free = findFreeLane(projectRef.current.music, start, dur);
+    const lane = (laneHint != null && laneHint === free) ? laneHint : free;
+    const m: MusicClip = { id: uid(), assetId, lane, start, duration: dur, volume: 0.35, fadeIn: 1, fadeOut: 2 };
     updateProject((p) => { p.music.push(m); return p; });
     setSelection({ kind: 'music', id: m.id });
-    showToast('Music added — adjust volume in inspector');
+    showToast(lane > 0 ? `Music added on its own track A${lane + 1}` : 'Music added — edges drag karke trim karo, S se split karo');
   }, [updateProject, showToast]);
 
+
   const addText = useCallback((patch?: Partial<TextOverlay>, text?: string) => {
+    const start = timeRef.current;
     const t: TextOverlay = {
-      id: uid(), text: text ?? 'Your text here', start: timeRef.current, duration: 4,
+      id: uid(), lane: 0, text: text ?? 'Your text here', start, duration: 4,
       x: 0.5, y: 0.5, fontSize: 0.06, color: '#ffffff', bgEnabled: false, bgColor: '#000000',
       bold: true, italic: false, align: 'center', fontFamily: FONT_OPTIONS[0], anim: 'fade', opacity: 1, rotation: 0,
       ...patch,
     };
+    if (patch?.lane == null) t.lane = findFreeLane(projectRef.current.texts, start, t.duration);
     updateProject((p) => { p.texts.push(t); return p; });
     setSelection({ kind: 'text', id: t.id });
-  }, [updateProject]);
+    if (t.lane > 0) showToast(`Text added on track T${t.lane + 1}`);
+  }, [updateProject, showToast]);
+
 
   // ---------- clip ops ----------
+  const splitItemAt = useCallback((kind: 'clip' | 'text' | 'music', id: string, t: number): boolean => {
+    const p = clone(projectRef.current);
+    let newId = '';
+    if (kind === 'clip') {
+      const c = p.clips.find((x) => x.id === id);
+      if (!c) return false;
+      let s = c.start;
+      if (c.track === 'V1') { let acc = 0; for (const cc of p.clips.filter((x) => x.track === 'V1')) { if (cc.id === id) { s = acc; break; } acc += cc.duration; } }
+      const local = t - s;
+      if (local <= 0.05 || local >= c.duration - 0.05) return false;
+      const idx = p.clips.findIndex((x) => x.id === id);
+      const right: Clip = { ...clone(c), id: uid(), trimStart: c.trimStart + local * c.speed, duration: c.duration - local, fadeIn: 0 };
+      if (c.track === 'V2') right.start = t;
+      c.duration = local; c.fadeOut = 0;
+      newId = right.id;
+      p.clips.splice(idx + 1, 0, right);
+    } else if (kind === 'text') {
+      const tx = p.texts.find((x) => x.id === id);
+      if (!tx) return false;
+      const local = t - tx.start;
+      if (local <= 0.05 || local >= tx.duration - 0.05) return false;
+      const right: TextOverlay = { ...clone(tx), id: uid(), start: t, duration: tx.duration - local };
+      tx.duration = local; newId = right.id; p.texts.push(right);
+    } else {
+      const m = p.music.find((x) => x.id === id);
+      if (!m) return false;
+      const local = t - m.start;
+      if (local <= 0.05 || local >= m.duration - 0.05) return false;
+      const right: MusicClip = { ...clone(m), id: uid(), start: t, duration: m.duration - local, fadeIn: 0 };
+      m.duration = local; m.fadeOut = 0; newId = right.id; p.music.push(right);
+    }
+    setHistory((h) => [...h.slice(-59), snapshotOf(projectRef.current)]);
+    setFuture([]);
+    setProject(p);
+    setSelection({ kind, id: newId });
+    showToast('Split ho gaya — dono pieces alag hain');
+    return true;
+  }, [showToast]);
+
   const splitAtPlayhead = useCallback(() => {
     const t = timeRef.current;
+    if (selection && splitItemAt(selection.kind, selection.id, t)) return;
+    const p = projectRef.current;
+    let acc = 0;
+    for (const c of p.clips.filter((x) => x.track === 'V1')) {
+      if (t > acc + 0.05 && t < acc + c.duration - 0.05) { splitItemAt('clip', c.id, t); return; }
+      acc += c.duration;
+    }
+    for (const c of p.clips.filter((x) => x.track === 'V2')) if (t > c.start + 0.05 && t < c.start + c.duration - 0.05) { splitItemAt('clip', c.id, t); return; }
+    for (const tx of p.texts) if (t > tx.start + 0.05 && t < tx.start + tx.duration - 0.05) { splitItemAt('text', tx.id, t); return; }
+    for (const m of p.music) if (t > m.start + 0.05 && t < m.start + m.duration - 0.05) { splitItemAt('music', m.id, t); return; }
+    showToast('Playhead ko kisi clip / music / text ke upar rakho, phir Split (S) dabao');
+  }, [selection, splitItemAt, showToast]);
+
+  const deleteById = useCallback((kind: 'clip' | 'text' | 'music', id: string) => {
     updateProject((p) => {
-      const v1 = p.clips.filter((c) => c.track === 'V1');
-      let acc = 0;
-      for (const c of [...v1]) {
-        const s = acc; acc += c.duration;
-        if (t > s + 0.05 && t < s + c.duration - 0.05) {
-          const idx = p.clips.findIndex((x) => x.id === c.id);
-          const leftDur = t - s;
-          const rightDur = c.duration - leftDur;
-          const right: Clip = { ...clone(c), id: uid(), trimStart: c.trimStart + leftDur * c.speed, duration: rightDur, fadeIn: 0 };
-          c.duration = leftDur; c.fadeOut = 0;
-          p.clips.splice(idx + 1, 0, right);
-          setSelection({ kind: 'clip', id: right.id });
-          showToast('Clip split at playhead');
-          return p;
-        }
-      }
-      // try V2 / text / music split
-      for (const c of p.clips.filter((x) => x.track === 'V2')) {
-        if (t > c.start + 0.05 && t < c.start + c.duration - 0.05) {
-          const idx = p.clips.findIndex((x) => x.id === c.id);
-          const right: Clip = { ...clone(c), id: uid(), start: t, trimStart: c.trimStart + (t - c.start) * c.speed, duration: c.start + c.duration - t, fadeIn: 0 };
-          c.duration = t - c.start; c.fadeOut = 0;
-          p.clips.splice(idx + 1, 0, right);
-          setSelection({ kind: 'clip', id: right.id });
-          showToast('Overlay split at playhead');
-          return p;
-        }
-      }
-      showToast('Move the playhead over a clip to split it');
+      if (kind === 'clip') p.clips = p.clips.filter((c) => c.id !== id);
+      else if (kind === 'text') p.texts = p.texts.filter((x) => x.id !== id);
+      else p.music = p.music.filter((x) => x.id !== id);
       return p;
     });
-  }, [updateProject, showToast]);
+    setSelection((s) => (s && s.kind === kind && s.id === id ? null : s));
+  }, [updateProject]);
+
 
   const deleteSelection = useCallback(() => {
     if (!selection) return;
@@ -428,7 +500,7 @@ export default function App() {
       const loadedAssets = new Map<string, MediaAsset>();
       (data.assets || []).forEach((a: MediaAsset) => loadedAssets.set(a.id, a));
       setAssets(loadedAssets);
-      setProject({ clips: data.clips || [], texts: data.texts || [], music: data.music || [], settings: data.settings || { aspect: '16:9', bgColor: '#000' }, title: data.title || 'My YouTube Video' });
+      setProject({ clips: (data.clips || []).map((c: any) => ({ lane: 0, ...c })), texts: (data.texts || []).map((t: any) => ({ lane: 0, ...t })), music: (data.music || []).map((m: any) => ({ lane: 0, ...m })), settings: data.settings || { aspect: '16:9', bgColor: '#000' }, title: data.title || 'My YouTube Video' });
       setHistory([]); setFuture([]); setSelection(null); setTimeBoth(0);
       showToast('Project loaded — re-import any local media files that are missing');
     } catch { showToast('Could not read that project file'); }
@@ -495,24 +567,32 @@ export default function App() {
   const tlWidth = Math.max(900, duration * zoom + 200);
   const timeToX = (t: number) => t * zoom;
 
-  const onRulerClick = (e: React.MouseEvent<HTMLDivElement>) => {
+  const onRulerScrub = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    setTimeBoth(x / zoom);
+    const xToTime = (clientX: number) => Math.max(0, (clientX - rect.left) / zoom);
+    setTimeBoth(xToTime(e.clientX));
+    const move = (ev: MouseEvent) => setTimeBoth(xToTime(ev.clientX));
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
   };
+
 
   const startClipDrag = (e: React.MouseEvent, kind: 'clip' | 'text' | 'music', id: string, mode: 'move' | 'trimL' | 'trimR') => {
     e.stopPropagation();
     setSelection({ kind, id } as Selection);
     const startX = e.clientX;
-    const orig = (() => {
+    const startY = e.clientY;
+    const orig: any = (() => {
       const p = projectRef.current;
       if (kind === 'clip') return clone(p.clips.find((c) => c.id === id)!);
       if (kind === 'text') return clone(p.texts.find((t) => t.id === id)!);
       return clone(p.music.find((m) => m.id === id)!);
     })();
+    const isV1 = kind === 'clip' && orig.track === 'V1';
+    const laneH = isV1 ? 54 : 46;
     const v1Before = (() => {
-      if (kind !== 'clip' || (orig as Clip).track !== 'V1') return 0;
+      if (!isV1) return 0;
       let acc = 0;
       for (const c of projectRef.current.clips.filter((x) => x.track === 'V1')) {
         if (c.id === id) return acc;
@@ -520,42 +600,72 @@ export default function App() {
       }
       return 0;
     })();
-    dragRef.current = { kind, id, mode, startX, orig, v1Before, moved: false, preDrag: snapshotOf(projectRef.current) };
+    const origStart: number = isV1 ? v1Before : orig.start;
+    const snapPoints = (): number[] => {
+      const pts: number[] = [timeRef.current];
+      const p = projectRef.current;
+      let acc = 0;
+      for (const c of p.clips.filter((x) => x.track === 'V1')) { pts.push(acc, acc + c.duration); acc += c.duration; }
+      p.clips.filter((x) => x.track === 'V2').forEach((c) => pts.push(c.start, c.start + c.duration));
+      p.texts.forEach((t) => pts.push(t.start, t.start + t.duration));
+      p.music.forEach((m) => pts.push(m.start, m.start + m.duration));
+      return pts;
+    };
+    dragRef.current = { kind, id, mode, startX, startY, orig, v1Before, moved: false, preDrag: snapshotOf(projectRef.current) };
 
     const onMove = (ev: MouseEvent) => {
       const d = dragRef.current;
       if (!d) return;
-      const dt = (ev.clientX - d.startX) / zoom;
-      if (Math.abs(ev.clientX - d.startX) > 2) d.moved = true;
+      let dt = (ev.clientX - d.startX) / zoom;
+      if (Math.abs(ev.clientX - d.startX) > 2 || Math.abs(ev.clientY - d.startY) > 2) d.moved = true;
+      const laneDelta = Math.round((ev.clientY - d.startY) / laneH);
+      // CapCut-style magnetic snapping to playhead & other clip edges
+      let snappedTo: number | null = null;
+      if (snapEnabled && !isV1) {
+        const thresh = 10 / zoom;
+        const pts = snapPoints();
+        if (mode === 'move') {
+          const cs = origStart + dt;
+          const ce = cs + orig.duration;
+          for (const pt of pts) {
+            if (Math.abs(pt - origStart) < 0.01 || Math.abs(pt - (origStart + orig.duration)) < 0.01) continue;
+            if (Math.abs(cs - pt) < thresh) { dt = pt - origStart; snappedTo = pt; break; }
+            if (Math.abs(ce - pt) < thresh) { dt = pt - (origStart + orig.duration); snappedTo = pt; break; }
+          }
+        } else if (mode === 'trimR') {
+          const ce = origStart + orig.duration + dt;
+          for (const pt of pts) if (Math.abs(ce - pt) < thresh) { dt = pt - (origStart + orig.duration); snappedTo = pt; break; }
+        } else {
+          const cs = origStart + dt;
+          for (const pt of pts) if (Math.abs(cs - pt) < thresh) { dt = pt - origStart; snappedTo = pt; break; }
+        }
+      }
+      setSnapTime(snappedTo);
       setProject((prev) => {
         const p = clone(prev);
         if (d.kind === 'clip') {
           const c = p.clips.find((x) => x.id === d.id);
           if (!c) return prev;
           if (d.mode === 'move') {
-            if (c.track === 'V2') c.start = Math.max(0, d.orig.start + dt);
-            else {
-              // reorder V1 by dragging
+            if (c.track === 'V2') {
+              c.start = Math.max(0, d.orig.start + dt);
+              c.lane = Math.max(0, (d.orig.lane || 0) + laneDelta);
+            } else {
               const v1 = p.clips.filter((x) => x.track === 'V1');
               const fromIdx = v1.findIndex((x) => x.id === d.id);
               const targetTime = d.v1Before + d.orig.duration / 2 + dt;
-              let acc = 0; let toIdx = v1.length - 1;
-              v1.forEach((cc, i) => { if (targetTime < acc + cc.duration / 2) { if (toIdx === v1.length - 1) toIdx = i; } acc += cc.duration; });
-              // simpler: compute insert index by center time
               let a2 = 0; let insert = v1.length;
               for (let i = 0; i < v1.length; i++) { if (targetTime < a2 + v1[i].duration) { insert = i; break; } a2 += v1[i].duration; }
               if (insert !== fromIdx) {
                 const [moved] = v1.splice(fromIdx, 1);
                 v1.splice(insert, 0, moved);
-                // rebuild clips array preserving V2 positions roughly: replace V1 sequence in place
-                const v2s = p.clips.filter((x) => x.track === 'V2');
-                p.clips = [...v1, ...v2s];
+                const rest = p.clips.filter((x) => x.track !== 'V1');
+                p.clips = [...v1, ...rest];
               }
             }
           } else if (d.mode === 'trimL') {
             if (c.track === 'V1') {
               const delta = Math.max(-d.orig.trimStart / d.orig.speed, Math.min(dt, d.orig.duration - 0.1));
-              // V1 left trim affects trimStart+duration but start is computed; emulate by adjusting trim and duration inverse? Left trim on V1: increasing trimStart shortens duration from left — but neighbors shift. Acceptable: adjust duration & trim, clamp.
               c.trimStart = Math.max(0, d.orig.trimStart + delta * c.speed);
               c.duration = Math.max(0.1, d.orig.duration - delta);
             } else {
@@ -570,13 +680,13 @@ export default function App() {
         } else if (d.kind === 'text') {
           const t = p.texts.find((x) => x.id === d.id);
           if (!t) return prev;
-          if (d.mode === 'move') t.start = Math.max(0, d.orig.start + dt);
+          if (d.mode === 'move') { t.start = Math.max(0, d.orig.start + dt); t.lane = Math.max(0, (d.orig.lane || 0) + laneDelta); }
           else if (d.mode === 'trimL') { const delta = Math.max(-d.orig.start, Math.min(dt, d.orig.duration - 0.1)); t.start = Math.max(0, d.orig.start + delta); t.duration = Math.max(0.1, d.orig.duration - delta); }
           else t.duration = Math.max(0.1, d.orig.duration + dt);
         } else {
           const m = p.music.find((x) => x.id === d.id);
           if (!m) return prev;
-          if (d.mode === 'move') m.start = Math.max(0, d.orig.start + dt);
+          if (d.mode === 'move') { m.start = Math.max(0, d.orig.start + dt); m.lane = Math.max(0, (d.orig.lane || 0) + laneDelta); }
           else if (d.mode === 'trimL') { const delta = Math.max(-d.orig.start, Math.min(dt, d.orig.duration - 0.1)); m.start = Math.max(0, d.orig.start + delta); m.duration = Math.max(0.1, d.orig.duration - delta); }
           else m.duration = Math.max(0.1, d.orig.duration + dt);
         }
@@ -586,6 +696,7 @@ export default function App() {
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      setSnapTime(null);
       const d = dragRef.current;
       dragRef.current = null;
       if (d?.moved && d.preDrag) {
@@ -604,8 +715,84 @@ export default function App() {
     else el.requestFullscreen?.().catch(() => showToast('Fullscreen not available here'));
   };
 
+  // ---- Drag media cards straight onto the timeline ----
+  const laneFromEvent = (target: EventTarget | null) => {
+    const el = (target as HTMLElement)?.closest?.('[data-track-type]');
+    return {
+      type: el?.getAttribute('data-track-type') || null,
+      lane: el?.getAttribute('data-lane') != null ? Number(el.getAttribute('data-lane')) : null,
+    };
+  };
+  const timeFromClientX = (clientX: number) => {
+    const inner = tlInnerRef.current;
+    if (!inner) return 0;
+    const rect = inner.getBoundingClientRect();
+    return Math.max(0, (clientX - rect.left - 86) / zoom);
+  };
+  const addAssetAtDrop = (assetId: string, atTime: number, targetType: string | null, targetLane: number | null) => {
+    const asset = assetsRef.current.get(assetId);
+    if (!asset) return;
+    const p = clone(projectRef.current);
+    const durBase = asset.duration || (asset.kind === 'image' ? 5 : 10);
+    const clipDur = asset.kind === 'image' ? 5 : durBase;
+    if (asset.kind === 'audio') {
+      const m: MusicClip = { id: uid(), assetId, lane: 0, start: atTime, duration: durBase, volume: 0.35, fadeIn: 1, fadeOut: 2 };
+      const occupied = targetLane != null && p.music.some((x) => (x.lane || 0) === targetLane && atTime < x.start + x.duration && atTime + m.duration > x.start);
+      m.lane = (targetLane != null && !occupied) ? targetLane : findFreeLane(p.music, atTime, m.duration);
+      p.music.push(m);
+      setSelection({ kind: 'music', id: m.id });
+    } else if (targetType === 'V1') {
+      const clip: Clip = { id: uid(), assetId, track: 'V1', lane: 0, start: 0, trimStart: 0, duration: clipDur, speed: 1, volume: 0.9, muted: false, filter: 'none', opacity: 1, scale: 1, x: 0, y: 0, rotation: 0, flipH: false, fadeIn: 0, fadeOut: 0.4, label: asset.name };
+      const v1 = p.clips.filter((c) => c.track === 'V1');
+      let acc = 0; let insertIdx = v1.length;
+      for (let i = 0; i < v1.length; i++) { if (atTime < acc + v1[i].duration) { insertIdx = i; break; } acc += v1[i].duration; }
+      const arrIdx = insertIdx < v1.length ? p.clips.findIndex((c) => c.id === v1[insertIdx].id) : p.clips.length;
+      p.clips.splice(arrIdx, 0, clip);
+      setSelection({ kind: 'clip', id: clip.id });
+    } else {
+      const clip: Clip = { id: uid(), assetId, track: 'V2', lane: 0, start: atTime, trimStart: 0, duration: clipDur, speed: 1, volume: 0.9, muted: false, filter: 'none', opacity: 1, scale: 1, x: 0, y: 0, rotation: 0, flipH: false, fadeIn: 0, fadeOut: 0.4, label: asset.name };
+      const occupied = targetType === 'V2' && targetLane != null && p.clips.some((c) => c.track === 'V2' && (c.lane || 0) === targetLane && atTime < c.start + c.duration && atTime + clipDur > c.start);
+      clip.lane = (targetType === 'V2' && targetLane != null && !occupied) ? targetLane : findFreeLane(p.clips.filter((c) => c.track === 'V2'), atTime, clipDur);
+      p.clips.push(clip);
+      setSelection({ kind: 'clip', id: clip.id });
+    }
+    setHistory((h) => [...h.slice(-59), snapshotOf(projectRef.current)]);
+    setFuture([]);
+    setProject(p);
+    showToast(asset.kind === 'audio' ? 'Music timeline pe add ho gaya' : 'Timeline pe add ho gaya — drag karke position adjust karo');
+  };
+  const onTlDragOver = (e: React.DragEvent) => {
+    if (!dragAssetRef.current) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    const { type, lane } = laneFromEvent(e.target);
+    setDropPreview({ time: timeFromClientX(e.clientX), type, lane });
+  };
+  const onTlDrop = (e: React.DragEvent) => {
+    const id = dragAssetRef.current || e.dataTransfer.getData('text/plain');
+    const { type, lane } = laneFromEvent(e.target);
+    const t = timeFromClientX(e.clientX);
+    setDropPreview(null);
+    dragAssetRef.current = null;
+    if (id && assetsRef.current.has(id)) { e.preventDefault(); addAssetAtDrop(id, t, type, lane); }
+  };
+  const onClipDoubleClick = (e: React.MouseEvent, kind: 'clip' | 'text' | 'music', id: string, start: number, dur: number) => {
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    splitItemAt(kind, id, start + ratio * dur);
+  };
+  const clipActions = (kind: 'clip' | 'text' | 'music', id: string, start: number, dur: number) => (
+    <div className="clip-actions" onMouseDown={(e) => e.stopPropagation()}>
+      <button title="Split karo (playhead andar hai to wahi se, warna beech se)" onClick={(e) => { e.stopPropagation(); const t = (timeRef.current > start && timeRef.current < start + dur) ? timeRef.current : start + dur / 2; splitItemAt(kind, id, t); }}><Scissors size={11} /></button>
+      <button title="Delete karo" onClick={(e) => { e.stopPropagation(); deleteById(kind, id); }}><Trash2 size={11} /></button>
+    </div>
+  );
+
   const v1Clips = project.clips.filter((c) => c.track === 'V1');
   const v2Clips = project.clips.filter((c) => c.track === 'V2');
+  const v2Lanes = v2Clips.reduce((mx, c) => Math.max(mx, (c.lane || 0) + 1), 1);
+  const textLanes = project.texts.reduce((mx, t) => Math.max(mx, (t.lane || 0) + 1), 1);
+  const musicLanes = project.music.reduce((mx, m) => Math.max(mx, (m.lane || 0) + 1), 1);
 
   // ---------- render ----------
   return (
@@ -663,10 +850,13 @@ export default function App() {
                 ))}
               </div>
               <h3>Your media ({assetList.length})</h3>
+              <p className="hint-text" style={{ marginBottom: 8 }}>Tip: kisi card ko seedha timeline par drag karke drop karo — video V1/V2 track par, music apne audio track par wahin aayega jahan chhoda.</p>
               {assetList.length === 0 && <p className="hint-text">Nothing imported yet. Upload a video to get started.</p>}
               <div className="asset-grid">
                 {assetList.map((a) => (
-                  <div key={a.id} className="asset-card">
+                  <div key={a.id} className="asset-card" draggable title="Timeline par drag karke chhodo"
+                      onDragStart={(e) => { dragAssetRef.current = a.id; e.dataTransfer.setData('text/plain', a.id); e.dataTransfer.effectAllowed = 'copy'; }}
+                      onDragEnd={() => { dragAssetRef.current = null; setDropPreview(null); }}>
                     <div className="asset-thumb" style={{ backgroundImage: a.thumb ? `url(${a.thumb})` : undefined, backgroundColor: '#000' }}>
                       {!a.thumb && (a.kind === 'video' ? <Film size={20} /> : a.kind === 'image' ? <ImageIcon size={20} /> : <Music size={20} />)}
                       <span className="kind">{a.kind}</span>
@@ -817,13 +1007,16 @@ export default function App() {
               <button className="btn btn-sm" onClick={() => addText()}><Type size={14} /> Text</button>
               <div className="spacer" />
               <span style={{ fontSize: 11.5, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 5 }}><Clock size={13} /> {fmtTime(duration)}</span>
+              <button className="btn btn-sm" title="Magnetic snapping on/off — clips playhead aur dusre clips ke kinaro se chipakte hain" style={snapEnabled ? { borderColor: 'var(--accent)', color: '#fff', background: 'var(--accent)' } : undefined} onClick={() => setSnapEnabled(!snapEnabled)}><Magnet size={14} /> Snap</button>
+              <button className="icon-btn" title="Zoom out" onClick={() => setZoom((z) => Math.max(8, z - 6))}><ZoomOut size={15} /></button>
+              <button className="icon-btn" title="Zoom in" onClick={() => setZoom((z) => Math.min(120, z + 6))}><ZoomIn size={15} /></button>
               <label style={{ fontSize: 11.5, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 6 }}>Zoom
-                <input type="range" min={8} max={90} value={zoom} onChange={(e) => setZoom(Number(e.target.value))} style={{ width: 110 }} />
+                <input type="range" min={8} max={120} value={zoom} onChange={(e) => setZoom(Number(e.target.value))} style={{ width: 100 }} />
               </label>
             </div>
-            <div className="tl-scroll">
-              <div className="tl-inner" style={{ width: tlWidth + 86 }}>
-                <div className="ruler" onClick={onRulerClick}>
+            <div className="tl-scroll" ref={tlScrollRef}>
+              <div className="tl-inner" ref={tlInnerRef} style={{ width: tlWidth + 86 }} onDragOver={onTlDragOver} onDragLeave={() => setDropPreview(null)} onDrop={onTlDrop}>
+                <div className="ruler" onMouseDown={onRulerScrub}>
                   {Array.from({ length: Math.ceil(duration / (zoom < 18 ? 5 : 1)) + 1 }).map((_, i) => {
                     const step = zoom < 18 ? 5 : 1;
                     const tt = i * step;
@@ -831,26 +1024,30 @@ export default function App() {
                     return <div key={i} className="ruler-tick" style={{ left: timeToX(tt) }}>{fmtTime(tt)}</div>;
                   })}
                 </div>
-                {/* V2 */}
-                <div className="track-row">
-                  <div className="track-label"><Layers size={13} /> Overlay</div>
-                  <div className="track-lane">
-                    {v2Clips.map((c) => (
-                      <div key={c.id} className={`clip clip-v2 ${selection?.kind === 'clip' && selection.id === c.id ? 'selected' : ''}`}
-                        style={{ left: timeToX(c.start), width: Math.max(18, c.duration * zoom) }}
-                        onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'move')}
-                        onClick={() => setSelection({ kind: 'clip', id: c.id })}>
-                        <div className="clip-label">{c.label || 'Overlay'}</div>
-                        <div className="clip-handle l" onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'trimL')} />
-                        <div className="clip-handle r" onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'trimR')} />
-                      </div>
-                    ))}
+                {/* Overlay lanes (V2, V3, ...) — har lane alag track */}
+                {Array.from({ length: v2Lanes }).map((_, lane) => (
+                  <div className="track-row" key={'v2-' + lane}>
+                    <div className="track-label"><Layers size={13} />{lane === 0 ? 'Overlay' : 'V' + (lane + 2)}</div>
+                    <div className={`track-lane${dropPreview?.type === 'V2' && dropPreview?.lane === lane ? ' drop-target' : ''}`} data-track-type="V2" data-lane={lane}>
+                      {v2Clips.filter((c) => (c.lane || 0) === lane).map((c) => (
+                        <div key={c.id} className={`clip clip-v2 ${selection?.kind === 'clip' && selection.id === c.id ? 'selected' : ''}`}
+                          style={{ left: timeToX(c.start), width: Math.max(18, c.duration * zoom) }}
+                          onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'move')}
+                          onClick={() => setSelection({ kind: 'clip', id: c.id })}
+                          onDoubleClick={(e) => onClipDoubleClick(e, 'clip', c.id, c.start, c.duration)}>
+                          <div className="clip-label">{c.label || 'Overlay'}</div>
+                          {selection?.kind === 'clip' && selection.id === c.id && clipActions('clip', c.id, c.start, c.duration)}
+                          <div className="clip-handle l" onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'trimL')} />
+                          <div className="clip-handle r" onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'trimR')} />
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                </div>
-                {/* V1 */}
+                ))}
+                {/* Main video track */}
                 <div className="track-row">
                   <div className="track-label"><Film size={13} /> Video</div>
-                  <div className="track-lane tall">
+                  <div className={`track-lane tall${dropPreview?.type === 'V1' ? ' drop-target' : ''}`} data-track-type="V1" data-lane={0}>
                     {(() => {
                       let acc = 0;
                       return v1Clips.map((c) => {
@@ -860,9 +1057,11 @@ export default function App() {
                           <div key={c.id} className={`clip clip-v1 ${selection?.kind === 'clip' && selection.id === c.id ? 'selected' : ''}`}
                             style={{ left: timeToX(s), width: Math.max(18, c.duration * zoom) }}
                             onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'move')}
-                            onClick={() => setSelection({ kind: 'clip', id: c.id })}>
+                            onClick={() => setSelection({ kind: 'clip', id: c.id })}
+                            onDoubleClick={(e) => onClipDoubleClick(e, 'clip', c.id, s, c.duration)}>
                             {asset?.thumb && <div className="clip-thumb" style={{ backgroundImage: `url(${asset.thumb})` }} />}
                             <div className="clip-label">{c.label || asset?.name || 'Clip'} · {fmtTime(c.duration)}</div>
+                            {selection?.kind === 'clip' && selection.id === c.id && clipActions('clip', c.id, s, c.duration)}
                             <div className="clip-handle l" onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'trimL')} />
                             <div className="clip-handle r" onMouseDown={(e) => startClipDrag(e, 'clip', c.id, 'trimR')} />
                           </div>
@@ -871,42 +1070,53 @@ export default function App() {
                     })()}
                   </div>
                 </div>
-                {/* Text */}
-                <div className="track-row">
-                  <div className="track-label"><Type size={13} /> Text</div>
-                  <div className="track-lane">
-                    {project.texts.map((t) => (
-                      <div key={t.id} className={`clip clip-text ${selection?.kind === 'text' && selection.id === t.id ? 'selected' : ''}`}
-                        style={{ left: timeToX(t.start), width: Math.max(18, t.duration * zoom) }}
-                        onMouseDown={(e) => startClipDrag(e, 'text', t.id, 'move')}
-                        onClick={() => setSelection({ kind: 'text', id: t.id })}>
-                        <div className="clip-label">{t.text.slice(0, 40)}</div>
-                        <div className="clip-handle l" onMouseDown={(e) => startClipDrag(e, 'text', t.id, 'trimL')} />
-                        <div className="clip-handle r" onMouseDown={(e) => startClipDrag(e, 'text', t.id, 'trimR')} />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                {/* Music */}
-                <div className="track-row">
-                  <div className="track-label"><Music size={13} /> Music</div>
-                  <div className="track-lane">
-                    {project.music.map((m) => {
-                      const a = assets.get(m.assetId);
-                      return (
-                        <div key={m.id} className={`clip clip-music ${selection?.kind === 'music' && selection.id === m.id ? 'selected' : ''}`}
-                          style={{ left: timeToX(m.start), width: Math.max(18, m.duration * zoom) }}
-                          onMouseDown={(e) => startClipDrag(e, 'music', m.id, 'move')}
-                          onClick={() => setSelection({ kind: 'music', id: m.id })}>
-                          <div className="clip-label">{a?.name || 'Music'}</div>
-                          <div className="clip-handle l" onMouseDown={(e) => startClipDrag(e, 'music', m.id, 'trimL')} />
-                          <div className="clip-handle r" onMouseDown={(e) => startClipDrag(e, 'music', m.id, 'trimR')} />
+                {/* Text lanes */}
+                {Array.from({ length: textLanes }).map((_, lane) => (
+                  <div className="track-row" key={'tx-' + lane}>
+                    <div className="track-label"><Type size={13} />{lane === 0 ? 'Text' : 'T' + (lane + 1)}</div>
+                    <div className={`track-lane${dropPreview?.type === 'TEXT' && dropPreview?.lane === lane ? ' drop-target' : ''}`} data-track-type="TEXT" data-lane={lane}>
+                      {project.texts.filter((t) => (t.lane || 0) === lane).map((t) => (
+                        <div key={t.id} className={`clip clip-text ${selection?.kind === 'text' && selection.id === t.id ? 'selected' : ''}`}
+                          style={{ left: timeToX(t.start), width: Math.max(18, t.duration * zoom) }}
+                          onMouseDown={(e) => startClipDrag(e, 'text', t.id, 'move')}
+                          onClick={() => setSelection({ kind: 'text', id: t.id })}
+                          onDoubleClick={(e) => onClipDoubleClick(e, 'text', t.id, t.start, t.duration)}>
+                          <div className="clip-label">{t.text.slice(0, 40)}</div>
+                          {selection?.kind === 'text' && selection.id === t.id && clipActions('text', t.id, t.start, t.duration)}
+                          <div className="clip-handle l" onMouseDown={(e) => startClipDrag(e, 'text', t.id, 'trimL')} />
+                          <div className="clip-handle r" onMouseDown={(e) => startClipDrag(e, 'text', t.id, 'trimR')} />
                         </div>
-                      );
-                    })}
+                      ))}
+                    </div>
                   </div>
-                </div>
+                ))}
+                {/* Audio lanes (A1, A2, ...) — har music apne track par */}
+                {Array.from({ length: musicLanes }).map((_, lane) => (
+                  <div className="track-row" key={'mu-' + lane}>
+                    <div className="track-label"><Music size={13} />A{lane + 1}</div>
+                    <div className={`track-lane${dropPreview?.type === 'AUDIO' && dropPreview?.lane === lane ? ' drop-target' : ''}`} data-track-type="AUDIO" data-lane={lane}>
+                      {project.music.filter((m) => (m.lane || 0) === lane).map((m) => {
+                        const a = assets.get(m.assetId);
+                        return (
+                          <div key={m.id} className={`clip clip-music ${selection?.kind === 'music' && selection.id === m.id ? 'selected' : ''}`}
+                            style={{ left: timeToX(m.start), width: Math.max(18, m.duration * zoom) }}
+                            onMouseDown={(e) => startClipDrag(e, 'music', m.id, 'move')}
+                            onClick={() => setSelection({ kind: 'music', id: m.id })}
+                            onDoubleClick={(e) => onClipDoubleClick(e, 'music', m.id, m.start, m.duration)}>
+                            <div className="wave-bars">{waveBars(m.id, Math.max(30, m.duration * zoom))}</div>
+                            <div className="clip-label">{a?.name || 'Music'}</div>
+                            {selection?.kind === 'music' && selection.id === m.id && clipActions('music', m.id, m.start, m.duration)}
+                            <div className="clip-handle l" onMouseDown={(e) => startClipDrag(e, 'music', m.id, 'trimL')} />
+                            <div className="clip-handle r" onMouseDown={(e) => startClipDrag(e, 'music', m.id, 'trimR')} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
                 {!hasClips && project.texts.length === 0 && <div className="tl-empty">Your timeline is empty — upload a video above to begin.</div>}
+                {snapTime != null && <div className="snap-line" style={{ left: 86 + timeToX(snapTime) }} />}
+                {dropPreview && <div className="drop-line" style={{ left: 86 + timeToX(dropPreview.time) }} />}
                 <div className="playhead" style={{ left: 86 + timeToX(time) }} />
               </div>
             </div>
@@ -1001,6 +1211,7 @@ export default function App() {
           {selText && (
             <>
               <h3>Text settings</h3>
+              <div className="kv"><span>Track</span><b>T{(selText.lane || 0) + 1}</b></div>
               <div className="field">
                 <label>Text</label>
                 <textarea value={selText.text} onChange={(e) => patchText(selText.id, { text: e.target.value })} rows={3} />
@@ -1069,6 +1280,7 @@ export default function App() {
             <>
               <h3>Music settings</h3>
               <div className="kv"><span>Track</span><b style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{assets.get(selMusic.assetId)?.name}</b></div>
+              <div className="kv"><span>Track</span><b>A{(selMusic.lane || 0) + 1}</b></div>
               <div className="field" style={{ marginTop: 12 }}>
                 <label><span style={{ display: 'flex', gap: 5, alignItems: 'center' }}><Volume2 size={13} /> Music volume</span> <b>{Math.round(selMusic.volume * 100)}%</b></label>
                 <input type="range" min={0} max={1} step={0.01} value={selMusic.volume} onChange={(e) => patchMusic(selMusic.id, { volume: Number(e.target.value) })} />
